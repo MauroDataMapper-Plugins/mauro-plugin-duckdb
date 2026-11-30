@@ -24,7 +24,7 @@ dependencies {
     implementation("ch.qos.logback:logback-classic")
     implementation("io.micronaut:micronaut-jackson-databind")
     implementation group: 'org.apache.groovy', name: 'groovy-json', version: '4.0.33'
-    runtimeOnly("org.yaml:snakeyaml")
+    implementation("org.yaml:snakeyaml")
 
     implementation("io.micronaut.sql:micronaut-jdbc-hikari")
 //    runtimeOnly("com.zaxxer:HikariCP:5.1.0")

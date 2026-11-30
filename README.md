@@ -1,25 +1,16 @@
 ## Usage
 
 ```
-Usage: mauro-plugin-duckdb-csv [-hV] [--ignore-csv-errors] [--quiet] [--summary]
-       [--[no-]detect-enumerations] [--[no-]detect-types]
-       [--[no-]first-row-is-header] [--[no-]generate-summary-metadata]
-       [--headers=<headers>] [--log-file=<logFile>] [-m=<modelName>]
-       [--max-enumerations=<maxEnumerations>]
-       [--metadata-namespace=<metadataNamespace>] -o=<output>
-       [--output-structure=<outputStructure>] -s=<sourceFile>
-       [--temp=<tempDirectory>]
-       [--enum-given-adornment=<enumGivenAdornment>[,<enumGivenAdornment>...]]...
-       [--enum-ignore-column=<enumIgnoreColumn>[,<enumIgnoreColumn>...]]...
-       [--enum-ignore-column-like=<enumIgnoreColumnLike>[,<enumIgnoreColumnLike>...]]...
-       [--enum-lookup-adornment=<enumLookupAdornment>[,<enumLookupAdornment>...]]...
-       [--exclude-schema=<excludeSchemas>[,<excludeSchemas>...]]...
-       [--excluded-columns=<excludeColumnsLike>[,<excludeColumnsLike>...]]...
-       [--excluded-tables=<excludeTablesLike>[,<excludeTablesLike>...]]...
-       [--include-schema=<includeSchemas>[,<includeSchemas>...]]...
-       [--included-columns=<includeColumnsLike>[,<includeColumnsLike>...]]...
-       [--included-tables=<includeTablesLike>[,<includeTablesLike>...]]...
-       [@<filename>...]
+Usage: mauro-plugin-duckdb-csv [-hV] -s=<sourceFile> -o=<output> [-m=<modelName>]
+       [--output-model-structure=<outputStructure>] [--metadata-namespace=<metadataNamespace>]
+       [--include-schema=<includeSchemas>[,<includeSchemas>...]]... [--exclude-schema=<excludeSchemas>[,<excludeSchemas>...]]...
+       [--included-tables=<includeTablesLike>[,<includeTablesLike>...]]... [--excluded-tables=<excludeTablesLike>[,<excludeTablesLike>...]]...
+       [--included-columns=<includeColumnsLike>[,<includeColumnsLike>...]]... [--excluded-columns=<excludeColumnsLike>[,<excludeColumnsLike>...]]...
+       [--enum-given-adornment=<enumGivenAdornment>[,<enumGivenAdornment>...]]... [--enum-lookup-rule=<enumLookupRuleSpecs>]...
+       [--enum-lookup-source=<enumLookupSource>] [--yaml-config=<yamlConfig>] [--enum-ignore-column=<enumIgnoreColumn>[,<enumIgnoreColumn>...]]...
+       [--enum-ignore-column-like=<enumIgnoreColumnLike>[,<enumIgnoreColumnLike>...]]... [--[no-]detect-enumerations] [--[no-]generate-summary-metadata]
+       [--max-enumerations=<maxEnumerations>] [--[no-]detect-types] [--[no-]first-row-is-header] [--ignore-csv-errors] [--headers=<headers>]
+       [--temp=<tempDirectory>] [--log-file=<logFile>] [--quiet] [--summary] [@<filename>...]
 Catalogue CSV, TSV, PSV, or TAB extracts as Mauro data models.
       [@<filename>...]      One or more argument files containing options.
       --[no-]detect-enumerations
@@ -41,9 +32,15 @@ Catalogue CSV, TSV, PSV, or TAB extracts as Mauro data models.
         <enumIgnoreColumnLike>...]
                             Column-name fragments excluded from enumeration
                               detection.
-      --enum-lookup-adornment=<enumLookupAdornment>[,<enumLookupAdornment>...]
-                            Column suffixes that identify coded enumeration
-                              columns.
+      --enum-lookup-source=<enumLookupSource>
+                            Directory treated as a global lookup DataModel,
+                              searched before the current source DataModel.
+      --enum-lookup-rule=<enumLookupRuleSpecs>
+                            Repeatable mapping: column-pattern[|column-pattern]
+                              =display,value,schema.table or
+                              display,value,SELECT/WITH query. Queries must
+                              expose the named value and display columns.
+                              Backslash escapes LIKE wildcards.
       --exclude-schema=<excludeSchemas>[,<excludeSchemas>...]
                             Exclude directory names matching SQL LIKE
                               pattern(s), using % and _ wildcards.
@@ -84,7 +81,7 @@ Catalogue CSV, TSV, PSV, or TAB extracts as Mauro data models.
                             Override the stable DuckDB namespace used for
                               source and profiling metadata.
   -o, --output=<output>     Output JSON file.
-      --output-structure=<outputStructure>
+      --output-model-structure=<outputStructure>
                             Output structure: DATA_MODEL (default) or
                               VERSIONED_FOLDER (immediate child directories
                               become DataModels).
@@ -93,6 +90,9 @@ Catalogue CSV, TSV, PSV, or TAB extracts as Mauro data models.
       --temp=<tempDirectory>
                             Directory for all temporary and transitional files;
                               created if needed.
+      --yaml-config=<yamlConfig>
+                            SQL-style YAML rules for schema, table, and column
+                              import policies.
   -V, --version             Print version information and exit.
 ```
 
@@ -101,6 +101,57 @@ Example using gradlew:
 ```bash
 ./gradlew run --args='-s csv_directory -o csv_datamodel.json'
 ```
+
+### Enumeration lookup tables and YAML policies
+
+Enumeration lookup tables can live in a separate directory, supplied with
+`--enum-lookup-source`. That directory is treated as one global DataModel and
+searched before the current source DataModel. A lookup table in the source is
+still catalogued normally unless filtered out. In `VERSIONED_FOLDER` mode,
+source fallback is scoped to the individual DataModel being catalogued.
+
+Pass repeatable `--enum-lookup-rule` options to map column names to their lookup
+table using SQL LIKE patterns. The lookup can be a `schema.table` reference or
+a DuckDB `SELECT`/`WITH` query. A query must return columns named (or aliased
+as) by the rule's `value` and `display` fields. Separate multiple column
+patterns in one rule with `|`; later matching rules override earlier CLI rules.
+In patterns, `%` matches any sequence and `_` matches one character. Prefix a
+wildcard with `\` to match it literally, for example `%\_concept_id` to require
+a literal underscore before `concept_id`.
+For example, use `CONCEPT` for most concept IDs and `DRUGS` for drug IDs:
+
+```bash
+java -jar mauro-plugin-duckdb-cli.jar --source extracts --enum-lookup-source lookups --enum-lookup-rule '%\_concept_id=concept_name,concept_id,main.CONCEPT' --enum-lookup-rule 'drug_concept_id|drug_source_concept_id=concept_name,concept_id,main.DRUGS' -o catalogue.json
+```
+
+For schema-, table-, or column-scoped policies, use `--yaml-config`. YAML rules
+use case-insensitive regular expressions matched against complete names; later
+rules override earlier options. A YAML lookup query runs against the global
+lookup DataModel, and its code values are matched to the current source column.
+For example:
+
+```yaml
+".*":
+  orders:
+    status_code:
+      enumeration: true
+      enumLookupEnabled: true
+      enumLookupTable: "SELECT code, label FROM reference.status WHERE active = true"
+      enumDisplayColumn: label
+      enumCodeColumn: code
+    patient_id:
+      countIdentifier: true
+      countLabel: patient identifier
+```
+
+Supported YAML options are `exclude`, `enumeration`,
+`enumerationIfLowCardinalityHeuristic`, `enumLookupEnabled`,
+`enumLookupTable`, `enumDisplayColumn`, `enumCodeColumn`, `countIdentifier`,
+and `countLabel`. Use `$` at schema or table scope for defaults. With
+`--summary`, the CLI reports whether lookup mappings were configured and used,
+distinct codes checked, matched and unmatched codes, and lookup operation errors.
+Unmatched codes are reported as warnings; missing lookup tables and failed
+lookup queries fail the run.
 
 ### CSV catalogue fixtures
 
@@ -115,7 +166,7 @@ Try the SQL Server shaped catalogue with table and column selection:
 Try the multi-model VersionedFolder fixture with explicit headers for the headerless TSV:
 
 ```bash
-./gradlew run --args='-s src/test/resources/csv-catalogues/edge_cases --output-structure VERSIONED_FOLDER --included-tables headerless --no-first-row-is-header --headers code,value -o /tmp/edge-catalogue.json'
+./gradlew run --args='-s src/test/resources/csv-catalogues/edge_cases --output-model-structure VERSIONED_FOLDER --included-tables headerless --no-first-row-is-header --headers code,value -o /tmp/edge-catalogue.json'
 ```
 
 ### Standalone command-line jar

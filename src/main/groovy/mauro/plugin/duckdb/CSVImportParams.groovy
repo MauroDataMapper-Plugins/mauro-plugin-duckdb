@@ -6,7 +6,10 @@ import java.nio.file.Path
 
 class CSVImportParams extends DuckDBImportParams {
     Path tempDirectory
+    CSVImportConfig importConfig
+    List<Map<String, String>> sourceLookupRelations = []
     CSVRunSummary runSummary
+    List<Map<String, Object>> parsedEnumLookupRules = []
 
     @ImportParameterConfig(displayName = 'Ignore CSV errors', description = 'Allow DuckDB to skip malformed CSV rows after strict parsing attempts fail.', order = 7, optional = true, group = @ImportGroupConfig(name = 'Configuration', order = 2))
     Boolean ignoreCsvErrors = false
@@ -16,6 +19,15 @@ class CSVImportParams extends DuckDBImportParams {
 
     @ImportParameterConfig(displayName = 'DuckDB metadata namespace', description = 'Namespace used for metadata produced by DuckDB. Defaults to the stable DuckDB namespace.', order = 2, optional = true, group = @ImportGroupConfig(name = 'Metadata', order = 2))
     String metadataNamespace
+
+    @ImportParameterConfig(displayName = 'Enumeration lookup source', description = 'Directory treated as a global DataModel for enumeration code lookups.', order = 8, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
+    Path enumLookupSource
+
+    @ImportParameterConfig(displayName = 'Enumeration lookup rules', description = 'Repeatable column-pattern to lookup mappings using display,value,schema.table or display,value,SELECT/WITH query; queries must expose the named value and display columns. SQL LIKE wildcards are supported; backslash escapes them.', order = 10, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
+    List<String> enumLookupRuleSpecs = []
+
+    @ImportParameterConfig(displayName = 'YAML configuration', description = 'SQL-style scoped schema, table, and column import policies.', order = 11, optional = true, group = @ImportGroupConfig(name = 'Configuration', order = 2))
+    String yamlConfigPath
 
     @ImportParameterConfig(displayName = 'Included schemas', description = 'Import only schema-like directory names matching these SQL LIKE patterns.', order = 1, optional = true, group = @ImportGroupConfig(name = 'Selection', order = 3))
     List<String> includeSchemas = []
@@ -37,9 +49,6 @@ class CSVImportParams extends DuckDBImportParams {
 
     @ImportParameterConfig(displayName = 'Enumeration given adornments', description = 'Column-name suffixes that mark columns as enumerations, like _IND or _TZ.', order = 1, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
     List<String> enumGivenAdornment = []
-
-    @ImportParameterConfig(displayName = 'Enumeration lookup adornments', description = 'Column-name suffixes that mark code columns as enumerations.', order = 2, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
-    List<String> enumLookupAdornment = []
 
     @ImportParameterConfig(displayName = 'Enumeration ignore columns', description = 'Exact column names to exclude from enumeration detection.', order = 3, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
     List<String> enumIgnoreColumn = []

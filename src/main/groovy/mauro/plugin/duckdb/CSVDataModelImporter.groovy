@@ -89,6 +89,12 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             if (params.outputStructure?.equalsIgnoreCase('VERSIONED_FOLDER') && !fileParameterPointsTo.isDirectory()) {
                 throw new IllegalArgumentException('VERSIONED_FOLDER output requires a directory source')
             }
+            params.importConfig = CSVImportConfig.load(params.yamlConfigPath)
+            params.parsedEnumLookupRules = parseEnumLookupRules(params.enumLookupRuleSpecs)
+            if (params.runSummary != null) params.runSummary.lookupTableConfigured = params.runSummary.lookupTableConfigured || params.importConfig.hasLookupTableRule() || !params.parsedEnumLookupRules.isEmpty()
+            if (params.enumLookupSource != null && (!Files.isDirectory(params.enumLookupSource) || !Files.isReadable(params.enumLookupSource))) {
+                throw new IllegalArgumentException("Enumeration lookup source is not a readable directory: ${params.enumLookupSource}")
+            }
 
             Path tempRoot = params.tempDirectory ?: Path.of(System.getProperty('java.io.tmpdir'))
             Files.createDirectories(tempRoot)
@@ -224,6 +230,10 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             // Do a check on the connection
             checkConnection(connection)
 
+            // The optional lookup source is one global DataModel. Its tables are
+            // registered in their schema so YAML SELECTs can use schema.table.
+            if (params.enumLookupSource != null) loadLookupDirectory(connection, params.enumLookupSource, params)
+
             // Recurse down the directory
             // Breadth first, ordered alphabetically
             // run the files, then the directories
@@ -239,16 +249,20 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
                     String modelIdentifier = modelPath.fileName.toString()
                     DataModel childModel = new DataModel(modelType: DataModelType.DATA_ASSET, label: Util.sanitiseForMauroLabel(Util.normaliseLabelCase(modelIdentifier)))
                     addMetadata(childModel.metadata, new Metadata(namespace: namespace(params), key: 'sourceIdentifier', value: sourceRoot.relativize(modelPath).toString()))
+                    if (params.enumLookupSource == null) loadLookupDirectory(connection, modelPath, params, true)
                     List<Path> modelPathChildren = modelPath.toFile().listFiles()?.collect { it.toPath() } ?: []
                     recurseDirectory(childModel, new ArrayList<Path>(modelPathChildren), childModel, connection, params, childModel, modelIdentifier, modelPath)
                     if (hasCatalogue(childModel)) importedModels << childModel
                     else params.runSummary?.omittedModels?.add(modelIdentifier)
+                    dropSourceLookupTables(connection, params)
                 }
             } else {
                 dataModel = new DataModel(modelType: DataModelType.DATA_ASSET, label: Util.sanitiseForMauroLabel(Util.normaliseLabelCase(modelName)))
                 addMetadata(dataModel.metadata, new Metadata(namespace: namespace(params), key: 'sourceIdentifier', value: fileParameterPointsTo.name))
+                if (params.enumLookupSource == null && fileParameterPointsTo.isDirectory()) loadLookupDirectory(connection, fileParameterPointsTo.toPath(), params, true)
                 recurseDirectory(dataModel, modelChildren, dataModel, connection, params, dataModel, modelName, fileParameterPointsTo.isDirectory() ? fileParameterPointsTo.toPath() : null)
                 if (hasCatalogue(dataModel)) importedModels << dataModel
+                dropSourceLookupTables(connection, params)
             }
         }
         finally
@@ -305,6 +319,113 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
         }
     }
 
+    private static String sourceSchema(Path sourceRoot, Path csvPath) {
+        if (sourceRoot == null || csvPath == null) return 'main'
+        Path relative = sourceRoot.relativize(csvPath)
+        relative.nameCount > 1 ? relative.getName(0).toString() : 'main'
+    }
+
+    private static void loadLookupDirectory(Connection connection, Path root, CSVImportParams params, boolean sourceFallback = false) {
+        if (root == null || !Files.isDirectory(root)) return
+        Files.walk(root).withCloseable { paths ->
+            paths.filter { Files.isRegularFile(it) && hasSuffix(it.fileName.toString(), dataSuffixes) }
+                .sorted().forEach { Path csv ->
+                    Path relative = root.relativize(csv)
+                    String schema = relative.nameCount > 1 ? relative.getName(0).toString() : 'main'
+                    // Root-level source tables are already loaded as the current relation; registering
+                    // them again would collide with the working table during profiling.
+                    if (sourceFallback && schema == 'main') return
+                    String table = removeFileNameSuffixes(csv.fileName.toString())
+                    if (sourceFallback && lookupRelationExists(connection, schema, table)) return
+                    createLookupView(connection, schema, table, csv)
+                    if (sourceFallback) params.sourceLookupRelations << [schema: schema, table: table]
+                }
+        }
+    }
+
+    private static void createLookupView(Connection connection, String schema, String table, Path csv) {
+        String schemaIdentifier = quotedIdentifier(schema)
+        String tableIdentifier = quotedIdentifier(table)
+        String pathLiteral = csv.toAbsolutePath().toString().replace("'", "''")
+        connection.prepareStatement("CREATE SCHEMA IF NOT EXISTS ${schemaIdentifier}").execute()
+        try {
+            connection.prepareStatement("CREATE VIEW ${schemaIdentifier}.${tableIdentifier} AS SELECT * FROM read_csv_auto('${pathLiteral}', normalize_names=false)").execute()
+        } catch (SQLException exception) {
+            throw new IllegalArgumentException("Could not register lookup CSV '${csv}': ${exception.message}", exception)
+        }
+    }
+
+    private static boolean lookupRelationExists(Connection connection, String schema, String table) {
+        PreparedStatement statement = connection.prepareStatement('SELECT count(*) FROM information_schema.tables WHERE lower(table_schema)=lower(?) AND lower(table_name)=lower(?)')
+        statement.setString(1, schema)
+        statement.setString(2, table)
+        ResultSet result = statement.executeQuery()
+        result.next() && result.getLong(1) > 0
+    }
+
+    private static void dropSourceLookupTables(Connection connection, CSVImportParams params) {
+        (params.sourceLookupRelations ?: []).each { Map relation ->
+            connection.prepareStatement("DROP VIEW IF EXISTS ${quotedIdentifier(relation.schema.toString())}.${quotedIdentifier(relation.table.toString())}").execute()
+        }
+        params.sourceLookupRelations?.clear()
+    }
+
+    private static Path lookupFile(Path root, String schema, String table) {
+        if (root == null) return null
+        if (!Files.isDirectory(root)) return null
+        Path foundPath = Files.walk(root).withCloseable { paths ->
+            List<Path> found = paths.filter { Files.isRegularFile(it) && hasSuffix(it.fileName.toString(), dataSuffixes) &&
+                removeFileNameSuffixes(it.fileName.toString()).equalsIgnoreCase(table) &&
+                it.parent.parent == root && it.parent.fileName.toString().equalsIgnoreCase(schema) }
+                .toList()
+            if (found.size() > 1) throw new IllegalArgumentException("Lookup '${schema}.${table}' is ambiguous under '${root}'")
+            found ? found.first() : null
+        }
+        foundPath
+    }
+
+    private static List<Map<String, Object>> parseEnumLookupRules(List<String> specifications) {
+        (specifications ?: []).collect { String specification ->
+            int separator = specification?.indexOf('=') ?: -1
+            if (separator <= 0 || separator == specification.length() - 1) {
+                throw new IllegalArgumentException("Enumeration lookup rule must be column-patterns=display,value,schema.table or display,value,SELECT/WITH query: '${specification}'")
+            }
+            List<String> patterns = specification.substring(0, separator).split(/\|/, -1).collect { it.trim() }.findAll { it }
+            List<String> descriptor = specification.substring(separator + 1).split(',', 3).collect { it.trim() }
+            if (!patterns || descriptor.size() != 3 || descriptor.any { !it }) {
+                throw new IllegalArgumentException("Enumeration lookup rule must be column-patterns=display,value,schema.table or display,value,SELECT/WITH query: '${specification}'")
+            }
+            [patterns: patterns, display: descriptor[0], code: descriptor[1], table: descriptor[2]]
+        }
+    }
+
+    private static Map<String, String> parseRelation(String relation) {
+        List<String> parts = relation?.trim()?.split(/\./, -1) as List<String>
+        if (parts == null || parts.size() != 2 || parts.any { !it.trim() }) throw new IllegalArgumentException("Lookup table must be schema.table: '${relation}'")
+        [schema: parts[0].trim(), table: parts[1].trim()]
+    }
+
+    private static String lookupQueryFor(String configuredTable, String display, String code,
+                                         Connection connection, Path currentSourceRoot, Path currentCsv,
+                                         CSVImportParams params) {
+        if (!configuredTable || !display || !code) return null
+        String trimmed = configuredTable.trim()
+        if (trimmed ==~ /(?is)^(select|with)\b.*/) return trimmed.replaceFirst(/;\s*$/, '').trim()
+        Map<String, String> relation = parseRelation(trimmed)
+        if (!lookupRelationExists(connection, relation.schema, relation.table)) {
+            Path globalFile = lookupFile(params.enumLookupSource, relation.schema, relation.table)
+            if (globalFile != null) createLookupView(connection, relation.schema, relation.table, globalFile)
+            else {
+                Path sourceFile = lookupFile(currentSourceRoot, relation.schema, relation.table)
+                if (sourceFile == null && currentCsv != null && removeFileNameSuffixes(currentCsv.fileName.toString()).equalsIgnoreCase(relation.table)) sourceFile = currentCsv
+                if (sourceFile == null) throw new IllegalArgumentException("Enumeration lookup table '${trimmed}' was not found in '${params.enumLookupSource ?: currentSourceRoot}' or the current source DataModel")
+                createLookupView(connection, relation.schema, relation.table, sourceFile)
+                params.sourceLookupRelations << [schema: relation.schema, table: relation.table]
+            }
+        }
+        "SELECT ${quotedIdentifier(code)}, ${quotedIdentifier(display)} FROM ${quotedIdentifier(relation.schema)}.${quotedIdentifier(relation.table)}"
+    }
+
     private static void addClass(final Object parent, final DataClass child)
     {
         if(parent instanceof DataModel)
@@ -339,11 +460,14 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             }
 
             final String originalTableName=removeFileNameSuffixes(filename)
-            if (!includedBy(originalTableName, params.includeTablesLike) || matchesAny(originalTableName, params.excludeTablesLike)) {
+            String schemaName = sourceSchema(sourceRoot, child)
+            if (!includedBy(originalTableName, params.includeTablesLike) || matchesAny(originalTableName, params.excludeTablesLike) ||
+                params.importConfig?.excluded(schemaName, originalTableName)) {
                 params.runSummary?.skippedFiles?.add(sourceRoot == null ? filename : sourceRoot.relativize(child).toString())
                 continue
             }
             final String tableName=Util.sanitiseForMauroLabel(Util.normaliseLabelCase(originalTableName))
+            final String workingTableName = "__mauro_csv_${UUID.randomUUID().toString().replace('-', '')}"
 
             final DataClass dataClass = new DataClass(label: tableName)
             addMetadata(dataClass.metadata, new Metadata(namespace: namespace(params), key: 'sourceIdentifier', value: sourceRoot == null ? filename : sourceRoot.relativize(child).toString()))
@@ -363,7 +487,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             {
                 String sniff = sniffs[sniffIndex]
                 // quote='"', escape='"',
-                final String DDL = "CREATE TABLE \"" + tableName + "\" AS SELECT * FROM read_csv"+sniff;
+                final String DDL = "CREATE TABLE \"" + workingTableName + "\" AS SELECT * FROM read_csv"+sniff;
                 PreparedStatement readCSVStatement = null;
 
                 boolean worked = false;
@@ -389,7 +513,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
                     try {
                         // See if it actually worked or not by issuing a SELECT over the table
 
-                        final String didItWork = "SELECT * FROM \"" + tableName + "\" LIMIT 1";
+                        final String didItWork = "SELECT * FROM \"" + workingTableName + "\" LIMIT 1";
 
                         rows = connection.prepareStatement(didItWork).executeQuery();
                         rows.next();
@@ -453,13 +577,14 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
                     """
 
             PreparedStatement columnsStatement = connection.prepareStatement(columnsStatementQuery)
-            columnsStatement.setString(1, tableName)
+            columnsStatement.setString(1, workingTableName)
 
             List<Map<String, Object>> columnResults = Util.resultSetToList(columnsStatement.executeQuery()).findAll { Map column ->
-                includedBy(column.column_name as String, params.includeColumnsLike) && !matchesAny(column.column_name as String, params.excludeColumnsLike)
+                includedBy(column.column_name as String, params.includeColumnsLike) && !matchesAny(column.column_name as String, params.excludeColumnsLike) &&
+                    !params.importConfig?.excluded(schemaName, originalTableName, column.column_name as String)
             }
             if (columnResults.isEmpty()) {
-                connection.prepareStatement("DROP TABLE IF EXISTS \"${tableName}\"").execute()
+                connection.prepareStatement("DROP TABLE IF EXISTS \"${workingTableName}\"").execute()
                 params.runSummary?.skippedFiles?.add(sourceRoot == null ? filename : sourceRoot.relativize(child).toString())
                 continue
             }
@@ -493,20 +618,23 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             columnResults.each {columnMap ->
                 DataElement dataElement = new DataElement(label: Util.sanitiseForMauroLabel(Util.normaliseLabelCase((String) columnMap.column_name)), minMultiplicity: columnMap.is_nullable ? 0 : 1, maxMultiplicity: 1, dataType: dataTypeMap[columnMap.data_type], description: columnMap.comment, order: ((String) columnMap.ordinal_position).toInteger())
 
-                addDuckResultsAsMetadata(dataElement, columnMap, params);
+                Map<String, Object> columnMetadata = new LinkedHashMap<>(columnMap)
+                columnMetadata.table_name = tableName
+                addDuckResultsAsMetadata(dataElement, columnMetadata, params);
                 addMetadata(dataElement.metadata, new Metadata(namespace: namespace(params), key: 'sourceIdentifier', value: "${sourceRoot == null ? filename : sourceRoot.relativize(child).toString()}/${columnMap.column_name}"))
                 addMetadata(dataElement.metadata, new Metadata(namespace: namespace(params), key: 'duckdbColumnName', value: columnMap.column_name))
 
                 dataClass.dataElements << dataElement
+                registerEnumerationLookup(params, schemaName, originalTableName, columnMap.column_name as String, child, sourceRoot, rootName)
 
                 log.info "table: [${columnMap.table_name}], column: [${columnMap.column_name}]"
             }
 
-            importDuckRowCounts(dataClass, tableName, connection, namespace(params));
-            if (params.detectEnumerations != false) importDuckEnumerationValues(dataModel,dataClass, tableName, connection, params);
+            importDuckRowCounts(dataClass, workingTableName, connection, namespace(params), params, schemaName, originalTableName);
+            if (params.detectEnumerations != false) importDuckEnumerationValues(dataModel,dataClass, workingTableName, connection, params, schemaName, originalTableName, child, sourceRoot, rootName);
             if (params.generateSummaryMetadata != false) {
-                importDuckSummaryMetadataForEnumerations(dataClass,tableName,connection);
-                importDuckSummaryMetadataForDatesAndNumbers(dataClass,tableName,connection);
+                importDuckSummaryMetadataForEnumerations(dataClass,workingTableName,connection,params, schemaName, originalTableName, child, sourceRoot, rootName);
+                importDuckSummaryMetadataForDatesAndNumbers(dataClass,workingTableName,connection);
             }
 
             // Make sure every element has a suggestion score for the explorer, if it hasn't been
@@ -547,7 +675,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             // Drop the table - avoids naming clashes
 
             boolean dropped=false;
-            final String drop="DROP TABLE \""+tableName+"\";"
+            final String drop="DROP TABLE \""+workingTableName+"\";"
             final PreparedStatement dropStatement = connection.prepareStatement(drop);
 
             try
@@ -593,7 +721,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             final String folderName=Util.normaliseLabelCase(removeFileNameSuffixes( filename  ))
 
             boolean schemaDirectory = sourceRoot != null && child.getParent() == sourceRoot
-            if (schemaDirectory && (!includedBy(folderName, params.includeSchemas) || matchesAny(folderName, params.excludeSchemas))) continue
+            if (schemaDirectory && (!includedBy(folderName, params.includeSchemas) || matchesAny(folderName, params.excludeSchemas) || params.importConfig?.excluded(folderName))) continue
             final DataClass dataClass = new DataClass(label: Util.sanitiseForMauroLabel(folderName))
             addMetadata(dataClass.metadata, new Metadata(namespace: namespace(params), key: 'sourceIdentifier', value: sourceRoot == null ? filename : sourceRoot.relativize(child).toString()))
 
@@ -639,13 +767,18 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
         sniffs
     }
 
-    /** SQL LIKE semantics: percent matches any sequence and underscore matches one character. */
+    /** SQL LIKE semantics: percent matches any sequence, underscore matches one character, and backslash escapes a literal. */
     static boolean matchesAny(String identifier, List<String> patterns) {
         if (!patterns) return false
         patterns.any { String pattern ->
             StringBuilder regex = new StringBuilder('(?is)^')
-            pattern.toCharArray().each { char ch ->
-                if (ch == '%') regex.append('.*')
+            char[] chars = pattern.toCharArray()
+            for (int index = 0; index < chars.length; index++) {
+                char ch = chars[index]
+                if (ch == '\\') {
+                    if (index + 1 >= chars.length) throw new IllegalArgumentException("LIKE pattern ends with the escape character: '${pattern}'")
+                    regex.append(java.util.regex.Pattern.quote(String.valueOf(chars[++index])))
+                } else if (ch == '%') regex.append('.*')
                 else if (ch == '_') regex.append('.')
                 else regex.append(java.util.regex.Pattern.quote(String.valueOf(ch)))
             }
@@ -714,7 +847,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
         CSVImportParams
     }
 
-    static void importDuckRowCounts(final DataClass dataClass, final String tableName, final Connection connection, String namespace = NAMESPACE_ME)
+    static void importDuckRowCounts(final DataClass dataClass, final String tableName, final Connection connection, String namespace = NAMESPACE_ME, CSVImportParams params = new CSVImportParams(), String schemaName = 'main', String tableIdentifier = null)
     {
         final String countAll="count(*) __count_all";
         final String countDistinct=dataClass.dataElements.collect {
@@ -761,9 +894,67 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
             }
             addMetadata(dataElement.metadata,new Metadata(namespace: namespace, key: 'max_string_length', value: max_len))
         }
+        DataElement countIdentifier = dataClass.dataElements.find { DataElement element ->
+            params.importConfig?.options(schemaName, tableIdentifier ?: tableName, sourceColumn(element))?.countIdentifier == true
+        }
+        if (countIdentifier != null) {
+            String columnSql = quotedIdentifier(sourceColumn(countIdentifier))
+            ResultSet countResult = connection.prepareStatement("SELECT count(DISTINCT ${columnSql}) FROM ${quotedIdentifier(tableName)} WHERE ${columnSql} IS NOT NULL").executeQuery()
+            countResult.next()
+            Object count = countResult.getObject(1)
+            String label = params.importConfig.options(schemaName, tableIdentifier ?: tableName, sourceColumn(countIdentifier)).countLabel?.toString() ?: countIdentifier.label
+            addMetadata(dataClass.metadata, new Metadata(namespace: namespace, key: 'count_identifier_count', value: count))
+            addMetadata(dataClass.metadata, new Metadata(namespace: namespace, key: 'count_identifier_label', value: label))
+        }
     }
 
-    static void importDuckEnumerationValues(final DataModel dataModel, final DataClass dataClass, final String tableName, final Connection connection, CSVImportParams params = new CSVImportParams())
+    private static String lookupIdentifier(String rootName, Path currentSourceRoot, Path currentCsv, String column) {
+        String relativePath = currentSourceRoot == null ? currentCsv?.fileName?.toString() : currentSourceRoot.relativize(currentCsv).toString()
+        "${rootName ?: '(source)'}/${relativePath ?: '(unknown file)'}/${column}"
+    }
+
+    private static Map lookupConfiguration(String columnName, String schemaName, String tableIdentifier, CSVImportParams params) {
+        Map<String, Object> options = params.importConfig?.options(schemaName, tableIdentifier, columnName) ?: [:]
+        Map<String, Object> cliRule = [:]
+        boolean cliRuleMatched = false
+        (params.parsedEnumLookupRules ?: []).each { Map<String, Object> rule ->
+            if (rule.patterns.any { String pattern -> matchesAny(columnName, [pattern]) }) {
+                cliRule.putAll(rule.findAll { key, value -> key != 'patterns' })
+                cliRuleMatched = true
+            }
+        }
+        String display = options.enumDisplayColumn?.toString() ?: cliRule.display?.toString()
+        String code = options.enumCodeColumn?.toString() ?: cliRule.code?.toString()
+        String table = options.enumLookupTable?.toString() ?: cliRule.table?.toString()
+        boolean explicit = options.enumLookupTable && options.enumDisplayColumn && options.enumCodeColumn
+        if ((!explicit && !cliRuleMatched) || !display || !code || !table) return null
+        [display: display, code: code, table: table, enabled: options.enumLookupEnabled != false, cliRuleMatched: cliRuleMatched]
+    }
+
+    private static void registerEnumerationLookup(CSVImportParams params, String schemaName, String tableIdentifier,
+                                                 String columnName, Path currentCsv, Path currentSourceRoot, String rootName) {
+        Map lookup = lookupConfiguration(columnName, schemaName, tableIdentifier, params)
+        if (lookup == null) return
+        params.runSummary?.registerEnumerationLookup(
+            lookupIdentifier(rootName, currentSourceRoot, currentCsv, columnName), lookup.table?.toString(), lookup.enabled != false)
+    }
+
+    private static Map lookupSpec(DataElement column, String schemaName, String tableIdentifier, Path currentCsv,
+                                  Path currentSourceRoot, String rootName, Connection connection, CSVImportParams params) {
+        Map config = lookupConfiguration(sourceColumn(column), schemaName, tableIdentifier, params)
+        if (config == null || config.enabled == false) return null
+        String identifier = lookupIdentifier(rootName, currentSourceRoot, currentCsv, sourceColumn(column))
+        params.runSummary?.attemptEnumerationLookup(identifier)
+        try {
+            String sql = lookupQueryFor(config.table.toString(), config.display.toString(), config.code.toString(), connection, currentSourceRoot, currentCsv, params)
+            [display: config.display, code: config.code, sql: sql, identifier: identifier]
+        } catch (Exception exception) {
+            params.runSummary?.failEnumerationLookup(identifier, exception.message ?: exception.class.simpleName)
+            throw exception
+        }
+    }
+
+    static void importDuckEnumerationValues(final DataModel dataModel, final DataClass dataClass, final String tableName, final Connection connection, CSVImportParams params = new CSVImportParams(), String schemaName = 'main', String tableIdentifier = null, Path currentCsv = null, Path currentSourceRoot = null, String rootName = null)
     {
         // Values can be enumerated if the number of distinct values is less than or equals to Util.MAX_ENUMERATION_VALUES
         // and for VARCHAR, the maximum length is less than or equals to Util.MAX_ENUMERATION_VALUE_LENGTH
@@ -783,11 +974,13 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
                 (params.enumIgnoreColumnLike ?: []).any { column.label.toLowerCase().contains(it.toLowerCase()) }
             final Metadata distinctValuesMetadata = column.metadata.find {it.key == 'distinct_values_count'}
             final Metadata notNullValuesCountMetadata = column.metadata.find {it.key == 'notNullValuesCount'}
+            Map<String, Object> policy = params.importConfig?.options(schemaName, tableIdentifier ?: tableName, sourceColumn(column)) ?: [:]
 
-            if ((params.enumGivenAdornment ?: []).any { column.label.toLowerCase().endsWith(it.toLowerCase()) } ||
-                (params.enumLookupAdornment ?: []).any { column.label.toLowerCase().endsWith(it.toLowerCase()) }) isEnumerationColumn = true
+            if ((params.enumGivenAdornment ?: []).any { column.label.toLowerCase().endsWith(it.toLowerCase()) }) isEnumerationColumn = true
+            Map<String, Object> configuredLookup = lookupConfiguration(sourceColumn(column), schemaName, tableIdentifier ?: tableName, params)
+            if (configuredLookup?.cliRuleMatched && configuredLookup.enabled != false) isEnumerationColumn = true
 
-            if (!isEnumerationColumn && !excludedFromEnumeration && distinctValuesMetadata != null && distinctValuesMetadata.value.toLong() <= (params.maxEnumerations ?: 80)) isEnumerationColumn = true
+            if (!isEnumerationColumn && !excludedFromEnumeration && policy.enumerationIfLowCardinalityHeuristic != false && distinctValuesMetadata != null && distinctValuesMetadata.value.toLong() <= (params.maxEnumerations ?: 80)) isEnumerationColumn = true
             if (excludedFromEnumeration) isEnumerationColumn = false
             if (isEnumerationColumn && notNullValuesCountMetadata != null && distinctValuesMetadata != null) {
                 final long notNullValuesCount = notNullValuesCountMetadata.value.toLong()
@@ -838,6 +1031,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
 
             // Add it to the list if it passes
 
+            if (policy.enumeration instanceof Boolean) isEnumerationColumn = policy.enumeration as Boolean
             if (isEnumerationColumn){enumerationColumns << column}
 
         }
@@ -868,40 +1062,60 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
 
         for(DataElement column : enumerationColumns)
         {
-            DataType enumerationType = new DataType(label: Util.sanitiseForMauroLabel("${tableName}.${column.label}"))
+            DataType enumerationType = new DataType(label: Util.sanitiseForMauroLabel("${dataClass.label}.${column.label}"))
             enumerationType.domainType = DataType.DataTypeKind.ENUMERATION_TYPE
 
-            Map<Object,Object> valueMap=(Map<Object,Object>) enumerationValuesMaps[column.label.toLowerCase()];
-            if(valueMap==null)
-            {
-                continue
-            }
-            if (valueMap.size() > 20000) {
+            Map lookup = lookupSpec(column, schemaName, tableIdentifier ?: tableName, currentCsv, currentSourceRoot, rootName, connection, params)
+            if (lookup != null) {
+                String columnSql = quotedIdentifier(sourceColumn(column))
+                String lookupValueQuery = "SELECT CAST(l.${quotedIdentifier(lookup.code)} AS VARCHAR) AS code, CAST(l.${quotedIdentifier(lookup.display)} AS VARCHAR) AS display FROM (${lookup.sql}) l JOIN ${quotedIdentifier(tableName)} s ON CAST(s.${columnSql} AS VARCHAR)=CAST(l.${quotedIdentifier(lookup.code)} AS VARCHAR) WHERE l.${quotedIdentifier(lookup.display)} IS NOT NULL GROUP BY 1,2 ORDER BY 1"
+                List<Map<String, Object>> matches
+                try {
+                    matches = Util.resultSetToList(connection.prepareStatement(lookupValueQuery).executeQuery())
+                    ResultSet checkedResult = connection.prepareStatement("SELECT count(DISTINCT CAST(${columnSql} AS VARCHAR)) FROM ${quotedIdentifier(tableName)} WHERE ${columnSql} IS NOT NULL").executeQuery()
+                    checkedResult.next()
+                    long checked = checkedResult.getLong(1)
+                    long matched = matches.collect { it.code?.toString() }.findAll { it != null }.toSet().size()
+                    params.runSummary?.recordEnumerationLookup(lookup.identifier as String, checked, matched)
+                } catch (Exception exception) {
+                    params.runSummary?.failEnumerationLookup(lookup.identifier as String, exception.message ?: exception.class.simpleName)
+                    throw exception
+                }
+                if (matches.size() > 20000) {
+                    log.warn('Skipping enumeration {}.{} because it exceeds the SQL importer maximum value count', dataClass.label, column.label)
+                    continue
+                }
+                matches.eachWithIndex { Map<String, Object> match, int idx ->
+                    String key = match.code?.toString()
+                    String value = match.display?.toString()
+                    if (key && value) enumerationType.enumerationValues << new EnumerationValue(key: key.replaceAll("[^\\p{Print}]", "�"), value: value.replaceAll("[^\\p{Print}]", "�"), order: idx)
+                }
+            } else {
+                Map<Object,Object> valueMap=(Map<Object,Object>) enumerationValuesMaps[column.label.toLowerCase()]
+                if(valueMap==null) continue
+                if (valueMap.size() > 20000) {
                 log.warn('Skipping enumeration {}.{} because it exceeds the SQL importer maximum value count', dataClass.label, column.label)
                 continue
-            }
-
-            Iterator<Object> valueMapKeysIterator=valueMap.keySet().iterator();
-            int idx=0;
-            while(valueMapKeysIterator.hasNext())
-            {
-                final Object keyObject=valueMapKeysIterator.next();
-
-                String key=keyObject.toString()
-                String str = key.replaceAll("[^\\p{Print}]", "�")
-
-                if (key != str) {
-                    log.warn "importEnumerationValues - non printable character(s) removed from enumeration value string for column [${tableName}.${column.label}]"
-                    log.trace(key)
-                    log.trace(str)
-                }
-                if (str) {
-                    enumerationType.enumerationValues << new EnumerationValue(key: Util.sanitiseForMauroLabel(str), value: str, order: idx)
-                } else {
-                    log.warn "enumeration value is null/blank! str: [$str], for column [${tableName}.${column.label}]"
                 }
 
-                idx++;
+                Iterator<Object> valueMapKeysIterator=valueMap.keySet().iterator();
+                int idx=0;
+                while(valueMapKeysIterator.hasNext())
+                {
+                    final Object keyObject=valueMapKeysIterator.next();
+
+                    String key=keyObject.toString()
+                    String str = key.replaceAll("[^\\p{Print}]", "�")
+
+                    if (key != str) {
+                        log.warn "importEnumerationValues - non printable character(s) removed from enumeration value string for column [${tableName}.${column.label}]"
+                        log.trace(key)
+                        log.trace(str)
+                    }
+                    if (str) enumerationType.enumerationValues << new EnumerationValue(key: Util.sanitiseForMauroLabel(str), value: str, order: idx)
+                    else log.warn "enumeration value is null/blank! str: [$str], for column [${tableName}.${column.label}]"
+                    idx++
+                }
             }
 
             if (enumerationType.enumerationValues) {
@@ -919,7 +1133,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
 
     }
 
-    static void importDuckSummaryMetadataForEnumerations(final DataClass dataClass, final String tableName, final Connection connection) {
+    static void importDuckSummaryMetadataForEnumerations(final DataClass dataClass, final String tableName, final Connection connection, CSVImportParams params = new CSVImportParams(), String schemaName = 'main', String tableIdentifier = null, Path currentCsv = null, Path currentSourceRoot = null, String rootName = null) {
 
         List<DataElement> enumerationColumns = dataClass.dataElements.findAll {it.dataType.dataTypeKind == DataType.DataTypeKind.ENUMERATION_TYPE}
 
@@ -928,20 +1142,34 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
         log.trace(enumerationColumns.toString())
 
         List<String> subqueries = enumerationColumns.collect {DataElement column ->
-            String columnName = column.label
+            String columnName = sourceColumn(column)
             String AS=columnName.toLowerCase()
-
-            """\
-            (
-                SELECT CAST( to_json(histogram("$columnName")) AS VARCHAR ) FROM "$tableName"
-            ) "$AS"
-            """.toString()
+            Map lookup = lookupSpec(column, schemaName, tableIdentifier ?: tableName, currentCsv, currentSourceRoot, rootName, connection, params)
+            if (lookup == null) {
+                "(SELECT CAST(to_json(histogram(${quotedIdentifier(columnName)})) AS VARCHAR) FROM ${quotedIdentifier(tableName)}) ${quotedIdentifier(AS)}"
+            } else {
+                String colSql = quotedIdentifier(columnName)
+                "(SELECT CAST(to_json(histogram(CAST(l.${quotedIdentifier(lookup.display)} AS VARCHAR))) AS VARCHAR) FROM ${quotedIdentifier(tableName)} s INNER JOIN (${lookup.sql}) l ON CAST(s.${colSql} AS VARCHAR)=CAST(l.${quotedIdentifier(lookup.code)} AS VARCHAR) WHERE l.${quotedIdentifier(lookup.display)} IS NOT NULL) ${quotedIdentifier(AS)}"
+            }
         }
 
         String query = "SELECT ${subqueries.join(', ')}"
 
         PreparedStatement summaryMetadataStatement = connection.prepareStatement(query)
-        List<Map<String, Object>> summaryMetadataJsonList=Util.resultSetToList(summaryMetadataStatement.executeQuery())
+        List<Map<String, Object>> summaryMetadataJsonList
+        try {
+            summaryMetadataJsonList = Util.resultSetToList(summaryMetadataStatement.executeQuery())
+        } catch (Exception exception) {
+            enumerationColumns.each { DataElement column ->
+                String columnName = sourceColumn(column)
+                Map lookup = lookupConfiguration(columnName, schemaName, tableIdentifier ?: tableName, params)
+                if (lookup != null && lookup.enabled != false) {
+                    String identifier = lookupIdentifier(rootName, currentSourceRoot, currentCsv, columnName)
+                    params.runSummary?.failEnumerationLookup(identifier, exception.message ?: exception.class.simpleName)
+                }
+            }
+            throw exception
+        }
         Map<String, Object> summaryMetadataJson = summaryMetadataJsonList.first()
 
         for(DataElement it : enumerationColumns)
