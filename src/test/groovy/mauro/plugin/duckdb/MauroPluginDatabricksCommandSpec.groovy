@@ -41,6 +41,8 @@ class MauroPluginDatabricksCommandSpec extends Specification {
         baos.toString().contains('--ignore-csv-errors')
         baos.toString().contains('--enum-lookup-source')
         baos.toString().contains('--enum-lookup-rule')
+        baos.toString().contains('Case-insensitive')
+        baos.toString().contains('full-name regexes')
         !baos.toString().contains('--enum-lookup-table')
         !baos.toString().contains('--enum-lookup-adornment')
         baos.toString().contains('--yaml-config')
@@ -239,8 +241,8 @@ class MauroPluginDatabricksCommandSpec extends Specification {
             System.setOut(new PrintStream(summaryOutput))
             PicocliRunner.run(MauroPluginCSVCommand, ctx, [
                 '--source', root.toString(), '--enum-lookup-source', lookupDirectory.toString(),
-                '--enum-lookup-rule', 'status_code|state_code=label,code,reference.status',
-                '--enum-lookup-rule', '%\\_concept_id=drug_name,drug_code,reference.drug_concepts',
+                '--enum-lookup-rule', 'schema=dbo;table=orders;column=(status_code|state_code)=>label,code,reference.status',
+                '--enum-lookup-rule', 'schema=dbo;table=orders;column=.*_concept_id=>drug_name,drug_code,reference.drug_concepts',
                 '--quiet', '--summary', '--output', output.toString()
             ] as String[])
         } finally {

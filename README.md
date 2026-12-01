@@ -36,11 +36,11 @@ Catalogue CSV, TSV, PSV, or TAB extracts as Mauro data models.
                             Directory treated as a global lookup DataModel,
                               searched before the current source DataModel.
       --enum-lookup-rule=<enumLookupRuleSpecs>
-                            Repeatable mapping: column-pattern[|column-pattern]
-                              =display,value,schema.table or
-                              display,value,SELECT/WITH query. Queries must
-                              expose the named value and display columns.
-                              Backslash escapes LIKE wildcards.
+                            Repeatable [schema=<regex>;][table=<regex>;]
+                              column=<regex>=>display,value,schema.table or
+                              display,value,SELECT/WITH query mapping. Column
+                              is required; selectors are case-insensitive full
+                              name regular expressions.
       --exclude-schema=<excludeSchemas>[,<excludeSchemas>...]
                             Exclude directory names matching SQL LIKE
                               pattern(s), using % and _ wildcards.
@@ -110,18 +110,22 @@ searched before the current source DataModel. A lookup table in the source is
 still catalogued normally unless filtered out. In `VERSIONED_FOLDER` mode,
 source fallback is scoped to the individual DataModel being catalogued.
 
-Pass repeatable `--enum-lookup-rule` options to map column names to their lookup
-table using SQL LIKE patterns. The lookup can be a `schema.table` reference or
-a DuckDB `SELECT`/`WITH` query. A query must return columns named (or aliased
-as) by the rule's `value` and `display` fields. Separate multiple column
-patterns in one rule with `|`; later matching rules override earlier CLI rules.
-In patterns, `%` matches any sequence and `_` matches one character. Prefix a
-wildcard with `\` to match it literally, for example `%\_concept_id` to require
-a literal underscore before `concept_id`.
+Pass repeatable `--enum-lookup-rule` options to map source columns to their
+lookup table. Rules use the same selectors as the SQL cataloguer:
+`[schema=<regex>;][table=<regex>;]column=<regex>=>display,value,lookup`. The
+column selector is required; schema and table are optional. Selectors are
+case-insensitive regular expressions matched against complete original source
+identifiers, and `\;` represents a literal semicolon in a selector. For CSV,
+schema is the source directory name (`main` for files directly under the
+DataModel), table is the original filename without its extension, and column is
+the original CSV header. The lookup is a `schema.table` reference or a DuckDB
+`SELECT`/`WITH` query. A query must return columns named (or aliased as) by the
+rule's `value` and `display` fields. Later matching rules override earlier CLI
+rules; YAML policies take precedence over CLI mappings.
 For example, use `CONCEPT` for most concept IDs and `DRUGS` for drug IDs:
 
 ```bash
-java -jar mauro-plugin-duckdb-cli.jar --source extracts --enum-lookup-source lookups --enum-lookup-rule '%\_concept_id=concept_name,concept_id,main.CONCEPT' --enum-lookup-rule 'drug_concept_id|drug_source_concept_id=concept_name,concept_id,main.DRUGS' -o catalogue.json
+java -jar mauro-plugin-duckdb-cli.jar --source extracts --enum-lookup-source lookups --enum-lookup-rule 'column=.*_concept_id=>concept_name,concept_id,main.CONCEPT' --enum-lookup-rule 'column=(drug_concept_id|drug_source_concept_id)=>concept_name,concept_id,main.DRUGS' -o catalogue.json
 ```
 
 For schema-, table-, or column-scoped policies, use `--yaml-config`. YAML rules

@@ -26,7 +26,7 @@ import java.nio.file.StandardCopyOption
         '    java -jar cataloguer.jar -s extracts --exclude-schema Archive --temp D:/DuckDBTemp -o catalogue.json --summary',
         '',
         '  Use an external lookup directory and map a source column to a lookup table:',
-        '    java -jar cataloguer.jar -s extracts --enum-lookup-source lookups --enum-lookup-rule "drug_concept_id=concept_name,concept_id,main.CONCEPT" -o catalogue.json --summary',
+        '    java -jar cataloguer.jar -s extracts --enum-lookup-source lookups --enum-lookup-rule "column=drug_concept_id=>concept_name,concept_id,main.CONCEPT" -o catalogue.json --summary',
         '',
         '  Apply schema, table, or column rules from YAML:',
         '    java -jar cataloguer.jar -s extracts --enum-lookup-source lookups --yaml-config rules.yaml -o catalogue.json --summary',
@@ -42,7 +42,11 @@ import java.nio.file.StandardCopyOption
         '      enumDisplayColumn: label',
         '',
         'Lookup queries must expose columns named by the configured value and display fields.',
-        'Patterns use SQL LIKE: %%%% matches any sequence, _ matches one character; backslash escapes literal wildcards \\%% \\_.'
+        'Lookup selectors use case-insensitive regular expressions matched against complete source identifiers.',
+        'Use [schema=<regex>;][table=<regex>;]column=<regex>=>display,value,schema.table; column is required.',
+        'For example: schema=clinical;table=orders;column=status_.*=>label,code,reference.status',
+        'The mapping may instead end with a DuckDB SELECT/WITH query exposing the value and display columns.',
+        'Escape a literal selector semicolon as \\;.'
 ], mixinStandardHelpOptions = true, showAtFileInUsageHelp = true, usageHelpWidth = 180,
         sortOptions = true, sortSynopsis = false)
 @Slf4j
@@ -94,7 +98,7 @@ class MauroPluginCSVCommand implements Runnable {
     @Option(names = ['--enum-given-adornment'], description = 'Column suffixes that identify enumerations, e.g. _IND.', split = ',', order = 12)
     List<String> enumGivenAdornment = []
 
-    @Option(names = ['--enum-lookup-rule'], description = 'Repeatable mapping: column-pattern[|pattern]=display,value,schema.table or display,value,SELECT/WITH query. A query must expose the named value and display columns. SQL LIKE %% and _ wildcards; backslash escapes them.', order = 13)
+    @Option(names = ['--enum-lookup-rule'], description = 'Repeatable [schema=<regex>;][table=<regex>;]column=<regex>=>display,value,schema.table or display,value,SELECT/WITH query mapping. Case-insensitive full-name regexes; column is required. Queries must expose the named value and display columns. Later matching rules override earlier CLI rules.', order = 13)
     List<String> enumLookupRuleSpecs = []
 
     @Option(names = ['--enum-lookup-source'], description = 'Directory holding any lookup Schema. When finding a lookup table, this directory is searched first, then the source.', order = 14)

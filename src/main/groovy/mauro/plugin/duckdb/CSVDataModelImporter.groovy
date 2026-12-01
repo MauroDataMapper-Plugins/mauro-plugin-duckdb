@@ -384,19 +384,8 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
         foundPath
     }
 
-    private static List<Map<String, Object>> parseEnumLookupRules(List<String> specifications) {
-        (specifications ?: []).collect { String specification ->
-            int separator = specification?.indexOf('=') ?: -1
-            if (separator <= 0 || separator == specification.length() - 1) {
-                throw new IllegalArgumentException("Enumeration lookup rule must be column-patterns=display,value,schema.table or display,value,SELECT/WITH query: '${specification}'")
-            }
-            List<String> patterns = specification.substring(0, separator).split(/\|/, -1).collect { it.trim() }.findAll { it }
-            List<String> descriptor = specification.substring(separator + 1).split(',', 3).collect { it.trim() }
-            if (!patterns || descriptor.size() != 3 || descriptor.any { !it }) {
-                throw new IllegalArgumentException("Enumeration lookup rule must be column-patterns=display,value,schema.table or display,value,SELECT/WITH query: '${specification}'")
-            }
-            [patterns: patterns, display: descriptor[0], code: descriptor[1], table: descriptor[2]]
-        }
+    private static List<CSVEnumLookupRule> parseEnumLookupRules(List<String> specifications) {
+        CSVEnumLookupRule.parseAll(specifications)
     }
 
     private static Map<String, String> parseRelation(String relation) {
@@ -917,9 +906,9 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
         Map<String, Object> options = params.importConfig?.options(schemaName, tableIdentifier, columnName) ?: [:]
         Map<String, Object> cliRule = [:]
         boolean cliRuleMatched = false
-        (params.parsedEnumLookupRules ?: []).each { Map<String, Object> rule ->
-            if (rule.patterns.any { String pattern -> matchesAny(columnName, [pattern]) }) {
-                cliRule.putAll(rule.findAll { key, value -> key != 'patterns' })
+        (params.parsedEnumLookupRules ?: []).each { CSVEnumLookupRule rule ->
+            if (rule.matches(schemaName, tableIdentifier, columnName)) {
+                cliRule.putAll([display: rule.displayColumn, code: rule.valueColumn, table: rule.lookupTable])
                 cliRuleMatched = true
             }
         }
@@ -978,7 +967,7 @@ class CSVDataModelImporter implements DataModelImporterPlugin<CSVImportParams> {
 
             if ((params.enumGivenAdornment ?: []).any { column.label.toLowerCase().endsWith(it.toLowerCase()) }) isEnumerationColumn = true
             Map<String, Object> configuredLookup = lookupConfiguration(sourceColumn(column), schemaName, tableIdentifier ?: tableName, params)
-            if (configuredLookup?.cliRuleMatched && configuredLookup.enabled != false) isEnumerationColumn = true
+            if (configuredLookup?.cliRuleMatched) isEnumerationColumn = true
 
             if (!isEnumerationColumn && !excludedFromEnumeration && policy.enumerationIfLowCardinalityHeuristic != false && distinctValuesMetadata != null && distinctValuesMetadata.value.toLong() <= (params.maxEnumerations ?: 80)) isEnumerationColumn = true
             if (excludedFromEnumeration) isEnumerationColumn = false

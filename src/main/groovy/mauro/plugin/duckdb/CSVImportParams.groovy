@@ -9,7 +9,7 @@ class CSVImportParams extends DuckDBImportParams {
     CSVImportConfig importConfig
     List<Map<String, String>> sourceLookupRelations = []
     CSVRunSummary runSummary
-    List<Map<String, Object>> parsedEnumLookupRules = []
+    List<CSVEnumLookupRule> parsedEnumLookupRules = []
 
     @ImportParameterConfig(displayName = 'Ignore CSV errors', description = 'Allow DuckDB to skip malformed CSV rows after strict parsing attempts fail.', order = 7, optional = true, group = @ImportGroupConfig(name = 'Configuration', order = 2))
     Boolean ignoreCsvErrors = false
@@ -23,7 +23,7 @@ class CSVImportParams extends DuckDBImportParams {
     @ImportParameterConfig(displayName = 'Enumeration lookup source', description = 'Directory treated as a global DataModel for enumeration code lookups.', order = 8, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
     Path enumLookupSource
 
-    @ImportParameterConfig(displayName = 'Enumeration lookup rules', description = 'Repeatable column-pattern to lookup mappings using display,value,schema.table or display,value,SELECT/WITH query; queries must expose the named value and display columns. SQL LIKE wildcards are supported; backslash escapes them.', order = 10, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
+    @ImportParameterConfig(displayName = 'Enumeration lookup rules', description = 'Repeatable [schema=<regex>;][table=<regex>;]column=<regex>=>display,value,schema.table or display,value,SELECT/WITH query mappings. Selectors are case-insensitive full-name regular expressions; column is required. Queries must expose the named value and display columns.', order = 10, optional = true, group = @ImportGroupConfig(name = 'Enumeration', order = 4))
     List<String> enumLookupRuleSpecs = []
 
     @ImportParameterConfig(displayName = 'YAML configuration', description = 'SQL-style scoped schema, table, and column import policies.', order = 11, optional = true, group = @ImportGroupConfig(name = 'Configuration', order = 2))
