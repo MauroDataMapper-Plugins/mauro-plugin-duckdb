@@ -31,7 +31,7 @@ class MauroPluginDatabricksCommandSpec extends Specification {
         }
 
         expect:
-        baos.toString().contains('--output-structure')
+        baos.toString().contains('--output-model-structure')
         baos.toString().contains('--included-tables')
         baos.toString().contains('--metadata-namespace')
         baos.toString().contains('--temp')
@@ -39,6 +39,13 @@ class MauroPluginDatabricksCommandSpec extends Specification {
         baos.toString().contains('--quiet')
         baos.toString().contains('--summary')
         baos.toString().contains('--ignore-csv-errors')
+        baos.toString().contains('--enum-lookup-source')
+        baos.toString().contains('--enum-lookup-rule')
+        baos.toString().contains('Case-insensitive')
+        baos.toString().contains('full-name regexes')
+        !baos.toString().contains('--enum-lookup-table')
+        !baos.toString().contains('--enum-lookup-adornment')
+        baos.toString().contains('--yaml-config')
     }
 
     void "empty filtered run is a successful no-op and summary explains why no output was written"() {
@@ -216,6 +223,49 @@ class MauroPluginDatabricksCommandSpec extends Specification {
         !json.contains('Description')
     }
 
+    void "CLI applies repeated column-bound lookup rules without YAML"() {
+        given:
+        def root = Files.createTempDirectory('csv-cli-enum-lookup')
+        def tableDirectory = Files.createDirectories(root.resolve('dbo'))
+        def lookupDirectory = Files.createTempDirectory('csv-cli-enum-lookup-source')
+        Files.createDirectories(lookupDirectory.resolve('reference'))
+        Files.writeString(tableDirectory.resolve('orders.csv'), 'id,status_code,state_code,drug_concept_id\n1,A,A,D1\n2,A,A,D1\n3,A,A,D1\n4,B,B,D2\n5,B,B,D2\n6,B,B,D2\n7,C,C,D3\n8,C,C,D3\n9,C,C,D3\n')
+        Files.writeString(lookupDirectory.resolve('reference/status.csv'), 'code,label\nA,Active\nB,Blocked\n')
+        Files.writeString(lookupDirectory.resolve('reference/drug_concepts.csv'), 'drug_code,drug_name\nD1,Drug One\nD2,Drug Two\n')
+        def output = root.resolve('catalogue.json')
+        ByteArrayOutputStream summaryOutput = new ByteArrayOutputStream()
+        PrintStream originalOut = System.out
+
+        when:
+        try {
+            System.setOut(new PrintStream(summaryOutput))
+            PicocliRunner.run(MauroPluginCSVCommand, ctx, [
+                '--source', root.toString(), '--enum-lookup-source', lookupDirectory.toString(),
+                '--enum-lookup-rule', 'schema=dbo;table=orders;column=(status_code|state_code)=>label,code,reference.status',
+                '--enum-lookup-rule', 'schema=dbo;table=orders;column=.*_concept_id=>drug_name,drug_code,reference.drug_concepts',
+                '--quiet', '--summary', '--output', output.toString()
+            ] as String[])
+        } finally {
+            System.setOut(originalOut)
+        }
+
+        then:
+        Files.readString(output).contains('Active')
+        Files.readString(output).contains('Blocked')
+        Files.readString(output).contains('Drug One')
+        Files.readString(output).contains('Drug Two')
+        summaryOutput.toString().contains('Status: COMPLETED WITH WARNINGS')
+        summaryOutput.toString().contains('Lookup table configured: yes')
+        summaryOutput.toString().contains('Lookup attempted: yes')
+        summaryOutput.toString().contains('Lookup used: yes')
+        summaryOutput.toString().contains('Distinct codes checked: 9')
+        summaryOutput.toString().contains('Codes matched: 6')
+        summaryOutput.toString().contains('Codes not found: 3')
+        summaryOutput.toString().contains('Lookup operation failures: 0')
+        summaryOutput.toString().contains('table=reference.status')
+        summaryOutput.toString().contains('table=reference.drug_concepts')
+    }
+
     void "CLI emits a VersionedFolder bundle and honours explicit header settings on checked-in CSVs"() {
         given:
         File source = new File(getClass().getResource('/csv-catalogues/edge_cases').toURI())
@@ -224,7 +274,7 @@ class MauroPluginDatabricksCommandSpec extends Specification {
         when:
         PicocliRunner.run(MauroPluginCSVCommand, ctx, [
             '--source', source.absolutePath,
-            '--output-structure', 'VERSIONED_FOLDER',
+            '--output-model-structure', 'VERSIONED_FOLDER',
             '--included-tables', 'headerless',
             '--no-first-row-is-header',
             '--headers', 'code,value',

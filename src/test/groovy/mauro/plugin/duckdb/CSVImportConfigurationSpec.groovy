@@ -17,6 +17,10 @@ class CSVImportConfigurationSpec extends Specification {
         'patient_table'| ['patient______'] || true
         'patient_table'| ['%_table']       || true
         'patient_table'| ['patientXtable'] || false
+        'drug_concept_id' | ['%\\_concept_id'] || true
+        'drugXconcept_id' | ['%\\_concept_id'] || false
+        'code%name'       | ['code\\%name']    || true
+        'codeXname'       | ['code\\%name']    || false
     }
 
     def "matcher treats non-LIKE metacharacters and path-looking strings as plain SQL identifier text"() {
@@ -49,6 +53,345 @@ class CSVImportConfigurationSpec extends Specification {
         expect:
         CSVDataModelImporter.namespace(new CSVImportParams()) == 'org.maurodata.plugins.duckdb'
         CSVDataModelImporter.namespace(new CSVImportParams(metadataNamespace: 'urn:customer:csv')) == 'urn:customer:csv'
+    }
+
+    def "SQL-style YAML config applies case-insensitive regex scopes and ordered overrides"() {
+        given:
+        def configFile = Files.createTempFile('csv-import-policy', '.yaml')
+        Files.writeString(configFile, '''
+".*":
+  "$":
+    enumerationIfLowCardinalityHeuristic: false
+  orders:
+    "$":
+      countIdentifier: true
+      countLabel: patient identifier
+    status_code:
+      enumeration: true
+      enumLookupEnabled: true
+      enumLookupTable: reference.status
+      enumDisplayColumn: label
+      enumCodeColumn: code
+  audit_.*:
+    "$":
+      exclude: true
+''')
+
+        when:
+        def config = CSVImportConfig.load(configFile.toString())
+
+        then:
+        config.options('DBO', 'Orders').countLabel == 'patient identifier'
+        config.options('dbo', 'orders', 'STATUS_CODE').enumeration == true
+        config.options('dbo', 'audit_log').exclude == true
+        config.options('dbo', 'orders', 'id').enumerationIfLowCardinalityHeuristic == false
+    }
+
+    def "YAML lookup SELECT uses the global lookup DataModel and maps codes to displays in enumeration summaries"() {
+        given:
+        def root = Files.createTempDirectory('csv-lookup-source')
+        def sourceSchema = Files.createDirectories(root.resolve('dbo'))
+        def lookupSchema = Files.createDirectories(root.resolve('reference'))
+        Files.writeString(sourceSchema.resolve('orders.csv'), 'id,status_code,description,auto_label,secret\n1,A,Repeated,X,x\n2,A,Repeated,X,y\n3,A,Other,X,z\n4,B,Other,Y,w\n5,B,Other,Y,v\n6,B,Other,Y,u\n')
+        Files.writeString(sourceSchema.resolve('audit_log.csv'), 'id\n1\n')
+        Files.createDirectories(root.resolve('private_schema'))
+        Files.writeString(root.resolve('private_schema/secret_table.csv'), 'id\n1\n')
+        Files.writeString(lookupSchema.resolve('status.csv'), 'code,label,enabled\nA,Active,true\nB,Blocked,true\nC,Closed,false\n')
+        def yaml = root.resolve('policy.yaml')
+        Files.writeString(yaml, '''
+".*":
+  "$":
+    enumerationIfLowCardinalityHeuristic: false
+  orders:
+    status_code:
+      enumeration: true
+      enumLookupEnabled: true
+      enumLookupTable: "SELECT code, label FROM reference.status WHERE enabled = true"
+      enumDisplayColumn: label
+      enumCodeColumn: code
+    id:
+      countIdentifier: true
+      countLabel: order identifier
+    description:
+      enumeration: false
+    secret:
+      exclude: true
+  audit_.*:
+    "$":
+      exclude: true
+private_.*:
+  "$":
+    exclude: true
+''')
+
+        when:
+        def models = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]), yamlConfigPath: yaml.toString()))
+        def classes = allClasses(models.first())
+        def orders = classes.find { it.label == 'Orders' }
+        def status = orders.dataElements.find { it.label == 'Status_Code' }
+        def histogram = new groovy.json.JsonSlurper().parseText(status.summaryMetadata.first().summaryMetadataReports.first().reportValue)
+
+        then:
+        status.dataType.enumerationValues.collectEntries { [(it.key): it.value] } == [A: 'Active', B: 'Blocked']
+        histogram == [Active: 3, Blocked: 3]
+        orders.metadata.any { it.key == 'count_identifier_count' && it.value.toString() == '6' }
+        orders.metadata.any { it.key == 'count_identifier_label' && it.value == 'order identifier' }
+        status.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.ENUMERATION_TYPE
+        orders.dataElements*.label.contains('Description')
+        orders.dataElements*.label.contains('Id')
+        orders.dataElements.find { it.label == 'Description' }.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.PRIMITIVE_TYPE
+        orders.dataElements.find { it.label == 'Auto_Label' }.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.PRIMITIVE_TYPE
+        !orders.dataElements*.label.contains('Secret')
+        !classes*.label.contains('Audit_Log')
+        !classes*.label.contains('Secret_Table')
+        classes.find { it.label == 'Status' } != null // source lookup files remain regular catalogue tables
+    }
+
+    def "global lookup DataModel takes precedence and is shared across VersionedFolder DataModels"() {
+        given:
+        def source = Files.createTempDirectory('csv-vf-lookup-source')
+        def lookup = Files.createTempDirectory('csv-global-lookup')
+        ['One', 'Two'].each { String model ->
+            Files.createDirectories(source.resolve("${model}/dbo"))
+            Files.createDirectories(source.resolve("${model}/reference"))
+            Files.writeString(source.resolve("${model}/dbo/orders.csv"), 'id,status_code\n1,A\n2,A\n3,B\n')
+            Files.writeString(source.resolve("${model}/reference/status.csv"), "code,label\nA,${model} Active\nB,${model} Blocked\n")
+        }
+        Files.createDirectories(lookup.resolve('reference'))
+        Files.writeString(lookup.resolve('reference/status.csv'), 'code,label\nA,Shared Active\nB,Shared Blocked\n')
+        def yaml = source.resolve('policy.yaml')
+        Files.writeString(yaml, '''
+".*":
+  orders:
+    status_code:
+      enumeration: true
+      enumLookupTable: reference.status
+      enumDisplayColumn: label
+      enumCodeColumn: code
+      enumLookupEnabled: true
+''')
+
+        when:
+        def models = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(source.toString(), '', new byte[0]), outputStructure: 'VERSIONED_FOLDER',
+            enumLookupSource: lookup, yamlConfigPath: yaml.toString()))
+
+        then:
+        models*.label.toSet() == ['One', 'Two'] as Set
+        models.every { model -> allClasses(model).find { it.label == 'Orders' }.dataElements.find { it.label == 'Status_Code' }.dataType.enumerationValues*.value.contains('Shared Active') }
+        models.every { model -> allClasses(model).find { it.label == 'Status' } != null }
+    }
+
+    def "configured lookup table that cannot be found fails the import"() {
+        given:
+        def root = Files.createTempDirectory('csv-missing-lookup')
+        Files.createDirectories(root.resolve('dbo'))
+        Files.writeString(root.resolve('dbo/orders.csv'), 'id,status_code\n1,A\n2,A\n3,B\n')
+        def yaml = root.resolve('policy.yaml')
+        Files.writeString(yaml, '''
+".*":
+  orders:
+    status_code:
+      enumeration: true
+      enumLookupEnabled: true
+      enumLookupTable: missing.status
+      enumDisplayColumn: label
+      enumCodeColumn: code
+''')
+        def summary = new CSVRunSummary()
+
+        when:
+        new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]), yamlConfigPath: yaml.toString(), runSummary: summary))
+
+        then:
+        def exception = thrown(IllegalArgumentException)
+        exception.message.contains("Enumeration lookup table 'missing.status' was not found")
+        summary.lookupTableConfigured
+        summary.enumerationLookupAttempted()
+        !summary.enumerationLookupUsed()
+        summary.enumerationLookupOperationFailures() == 1
+        summary.enumerationLookupDetails.first().errors.first().contains("was not found")
+    }
+
+    def "column-bound lookup rule resolves against the lookup source first"() {
+        given:
+        def root = Files.createTempDirectory('csv-cli-lookup-descriptor')
+        def sourceSchema = Files.createDirectories(root.resolve('dbo'))
+        def sourceLookupSchema = Files.createDirectories(root.resolve('reference'))
+        def lookupRoot = Files.createTempDirectory('csv-global-lookup-descriptor')
+        Files.createDirectories(lookupRoot.resolve('reference'))
+        Files.writeString(sourceSchema.resolve('orders.csv'), 'status_code\nA\nA\nA\nB\nB\nB\n')
+        Files.writeString(sourceLookupSchema.resolve('status.csv'), 'code,label\nA,Source Active\nB,Source Blocked\n')
+        Files.writeString(lookupRoot.resolve('reference/status.csv'), 'code,label\nA,Global Active\nB,Global Blocked\n')
+
+        when:
+        def model = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]),
+            enumLookupSource: lookupRoot,
+            enumLookupRuleSpecs: ['column=status_code=>label,code,reference.status'])).first()
+        def status = allClasses(model).find { it.label == 'Orders' }.dataElements.first()
+
+        then:
+        status.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.ENUMERATION_TYPE
+        status.dataType.enumerationValues.collectEntries { [(it.key): it.value] } == [A: 'Global Active', B: 'Global Blocked']
+        status.metadata.find { it.key == 'table_name' }.value == 'Orders'
+        !status.metadata.find { it.key == 'table_name' }.value.toString().startsWith('__mauro_csv_')
+        allClasses(model).find { it.label == 'Status' } != null
+    }
+
+    def "CLI lookup rule executes a filtered SELECT against the global lookup DataModel"() {
+        given:
+        def root = Files.createTempDirectory('csv-cli-lookup-select')
+        def sourceSchema = Files.createDirectories(root.resolve('clinical'))
+        def lookupRoot = Files.createTempDirectory('csv-global-lookup-select')
+        def lookupSchema = Files.createDirectories(lookupRoot.resolve('reference'))
+        Files.writeString(sourceSchema.resolve('observations.csv'), 'status_code\nA\nA\nA\nB\nB\nB\n')
+        Files.writeString(lookupSchema.resolve('status.csv'), 'code,label,enabled\nA,Active,true\nB,Inactive,false\n')
+
+        when:
+        def model = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]),
+            enumLookupSource: lookupRoot,
+            enumLookupRuleSpecs: ['schema=clinical;table=observations;column=status_code=>label,code,SELECT code, label FROM reference.status WHERE enabled = true'])).first()
+        def status = allClasses(model).find { it.label == 'Observations' }.dataElements.first()
+
+        then:
+        status.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.ENUMERATION_TYPE
+        status.dataType.enumerationValues.collectEntries { [(it.key): it.value] } == [A: 'Active']
+    }
+
+    def "later CLI lookup rules win and YAML lookup settings override the CLI mapping"() {
+        given:
+        def root = Files.createTempDirectory('csv-lookup-precedence')
+        def sourceSchema = Files.createDirectories(root.resolve('dbo'))
+        def lookupRoot = Files.createTempDirectory('csv-lookup-precedence-global')
+        def lookupSchema = Files.createDirectories(lookupRoot.resolve('reference'))
+        Files.writeString(sourceSchema.resolve('orders.csv'), 'status_code,state_code\nA,A\nA,A\nA,A\nB,B\nB,B\nB,B\n')
+        Files.writeString(lookupSchema.resolve('general.csv'), 'code,label\nA,General Active\nB,General Blocked\n')
+        Files.writeString(lookupSchema.resolve('specific.csv'), 'code,label\nA,Specific Active\nB,Specific Blocked\n')
+        Files.writeString(lookupSchema.resolve('yaml.csv'), 'id,description\nA,YAML Active\nB,YAML Blocked\n')
+        def yaml = root.resolve('policy.yaml')
+        Files.writeString(yaml, '''
+".*":
+  orders:
+    state_code:
+      enumeration: true
+      enumLookupEnabled: true
+      enumLookupTable: reference.yaml
+      enumDisplayColumn: description
+      enumCodeColumn: id
+''')
+
+        when:
+        def model = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]),
+            enumLookupSource: lookupRoot,
+            yamlConfigPath: yaml.toString(),
+            enumLookupRuleSpecs: [
+                'column=(status_code|state_code)=>label,code,reference.general',
+                'schema=dbo;table=orders;column=(status_code|state_code)=>label,code,reference.specific'
+            ])).first()
+        def orders = allClasses(model).find { it.label == 'Orders' }
+
+        then:
+        orders.dataElements.find { it.metadata.find { md -> md.key == 'duckdbColumnName' }?.value == 'status_code' }
+            .dataType.enumerationValues*.value.toSet() == ['Specific Active', 'Specific Blocked'] as Set
+        orders.dataElements.find { it.metadata.find { md -> md.key == 'duckdbColumnName' }?.value == 'state_code' }
+            .dataType.enumerationValues*.value.toSet() == ['YAML Active', 'YAML Blocked'] as Set
+    }
+
+    def "lookup disabled by YAML keeps CLI enumeration values but skips display lookup"() {
+        given:
+        def root = Files.createTempDirectory('csv-lookup-disabled')
+        def sourceSchema = Files.createDirectories(root.resolve('dbo'))
+        Files.writeString(sourceSchema.resolve('orders.csv'), 'status_code\nA\nA\nA\nB\nB\nB\n')
+        def yaml = root.resolve('policy.yaml')
+        Files.writeString(yaml, '''
+".*":
+  orders:
+    status_code:
+      enumLookupEnabled: false
+''')
+        def summary = new CSVRunSummary()
+
+        when:
+        def model = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]), yamlConfigPath: yaml.toString(),
+            enumLookupRuleSpecs: ['schema=dbo;table=orders;column=status_code=>label,code,missing.lookup'], runSummary: summary)).first()
+        def status = allClasses(model).find { it.label == 'Orders' }.dataElements.first()
+
+        then:
+        status.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.ENUMERATION_TYPE
+        status.dataType.enumerationValues.collectEntries { [(it.key): it.value] } == [A: 'A', B: 'B']
+        summary.lookupTableConfigured
+        !summary.enumerationLookupAttempted()
+        !summary.enumerationLookupUsed()
+    }
+
+    def "profile quality and enum-ignore controls still reject matched lookup-rule candidates"() {
+        given:
+        def root = Files.createTempDirectory('csv-lookup-quality-controls')
+        def sourceSchema = Files.createDirectories(root.resolve('dbo'))
+        Files.writeString(sourceSchema.resolve('orders.csv'), '''status_code,rare_code
+A,A
+A,B
+A,C
+B,D
+B,E
+B,F
+''')
+
+        when:
+        def model = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(root.toString(), '', new byte[0]), enumIgnoreColumn: ['Status_Code'],
+            enumLookupRuleSpecs: ['schema=dbo;table=orders;column=.*_code=>label,code,main.lookup'])).first()
+        def orders = allClasses(model).find { it.label == 'Orders' }
+
+        then:
+        orders.dataElements.every { it.dataType.dataTypeKind == org.maurodata.domain.datamodel.DataType.DataTypeKind.PRIMITIVE_TYPE }
+    }
+
+    def "VersionedFolder lookup selectors use each child model's schema and table names including main"() {
+        given:
+        def source = Files.createTempDirectory('csv-vf-selector-scope')
+        ['One', 'Two'].each { String model ->
+            Files.createDirectories(source.resolve("${model}/clinical"))
+            Files.createDirectories(source.resolve("${model}/dbo"))
+            Files.writeString(source.resolve("${model}/clinical/orders.csv"), 'clinical_code\nA\nA\nA\nB\nB\nB\n')
+            Files.writeString(source.resolve("${model}/dbo/orders.csv"), 'dbo_code\nA\nA\nA\nB\nB\nB\n')
+            Files.writeString(source.resolve("${model}/root_orders.csv"), 'root_code\nA\nA\nA\nB\nB\nB\n')
+        }
+        def lookup = Files.createTempDirectory('csv-vf-selector-global')
+        Files.createDirectories(lookup.resolve('reference'))
+        Files.writeString(lookup.resolve('reference/clinical.csv'), 'code,label\nA,Clinical Active\nB,Clinical Blocked\n')
+        Files.writeString(lookup.resolve('reference/dbo.csv'), 'code,label\nA,Database Active\nB,Database Blocked\n')
+        Files.writeString(lookup.resolve('root.csv'), 'code,label\nA,Root Active\nB,Root Blocked\n')
+
+        when:
+        def models = new CSVDataModelImporter().importDomain(new CSVImportParams(
+            importFile: new FileParameter(source.toString(), '', new byte[0]), outputStructure: 'VERSIONED_FOLDER',
+            enumLookupSource: lookup,
+            enumLookupRuleSpecs: [
+                'schema=clinical;table=orders;column=clinical_code=>label,code,reference.clinical',
+                'schema=dbo;table=orders;column=dbo_code=>label,code,reference.dbo',
+                'schema=main;table=root_orders;column=root_code=>label,code,main.root'
+            ]) )
+
+        then:
+        models*.label.toSet() == ['One', 'Two'] as Set
+        models.every { model ->
+            allClasses(model).find { it.label == 'Orders' && it.dataElements*.label.contains('Clinical_Code') }
+                .dataElements.first().dataType.enumerationValues*.value.toSet() == ['Clinical Active', 'Clinical Blocked'] as Set
+        }
+        models.every { model ->
+            allClasses(model).find { it.label == 'Orders' && it.dataElements*.label.contains('Dbo_Code') }
+                .dataElements.first().dataType.enumerationValues*.value.toSet() == ['Database Active', 'Database Blocked'] as Set
+        }
+        models.every { model ->
+            allClasses(model).find { it.label == 'Root_Orders' }.dataElements.first().dataType.enumerationValues*.value.toSet() == ['Root Active', 'Root Blocked'] as Set
+        }
     }
 
     def "directory imports retain table and column source identifiers and support VersionedFolder model boundaries"() {
